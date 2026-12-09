@@ -24,6 +24,24 @@ export default {
     try {
       if (url.pathname === '/api/ping') return json({ ok: true, keys: { twelveData: !!env.TWELVE_DATA_KEY, finnhub: !!env.FINNHUB_KEY } }, 200, cors);
 
+      // Does each key work? Reports only the provider's status message, never the key.
+      if (url.pathname === '/api/check') {
+        const out = {};
+        if (env.TWELVE_DATA_KEY) {
+          try {
+            const j = await (await fetch(`https://api.twelvedata.com/time_series?symbol=AAPL&interval=1day&outputsize=2&apikey=${env.TWELVE_DATA_KEY}`)).json();
+            out.twelveData = j.status === 'ok' ? 'works' : `${j.code || ''} ${j.message || 'error'}`.trim();          } catch (e) { out.twelveData = 'unreachable: ' + e.message; }
+        }
+        if (env.FINNHUB_KEY) {
+          try {
+            const res = await fetch(`https://finnhub.io/api/v1/quote?symbol=AAPL&token=${env.FINNHUB_KEY}`);
+            const j = await res.json();
+            out.finnhub = j.c > 0 ? 'works' : `${res.status} ${j.error || 'no price'}`;
+          } catch (e) { out.finnhub = 'unreachable: ' + e.message; }
+        }
+        return json(out, 200, cors);
+      }
+
       if (url.pathname === '/api/chart') {
         const symbol = (url.searchParams.get('symbol') || '').toUpperCase();
         const range = url.searchParams.get('range') || '1y';
@@ -50,10 +68,12 @@ export default {
 
 // ---- History ----
 async function chart(env, symbol, range, interval) {
+  let why = 'no Twelve Data key';
   if (env.TWELVE_DATA_KEY) {
-    try { return await chartTwelveData(env.TWELVE_DATA_KEY, symbol, range, interval); } catch (_) { /* fall back */ }
+    try { return { ...(await chartTwelveData(env.TWELVE_DATA_KEY, symbol, range, interval)), via: 'twelvedata' }; }
+    catch (e) { why = e.message; }
   }
-  return chartYahoo(symbol, range, interval);
+  return { ...(await chartYahoo(symbol, range, interval)), via: 'yahoo', why };
 }
 
 const tdSymbol = s => (s.endsWith('-USD') ? s.replace('-USD', '/USD') : s); // BTC-USD -> BTC/USD
