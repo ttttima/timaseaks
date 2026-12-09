@@ -3,7 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>SignalDesk — Market Signal Dashboard</title>
+  <title>TimaSeaks — Market Signal Dashboard</title>
+  <link rel="icon" type="image/svg+xml" href="assets/logo.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet" />
@@ -13,7 +14,7 @@
 <div id="bg" aria-hidden="true"></div>
 <div class="shell">
   <aside class="sidebar" id="sidebar">
-    <div class="brand">SignalDesk</div>
+    <div class="brand"><svg class="brand-mark" viewBox="0 0 512 512" aria-hidden="true"><mask id="logoMask"><g fill="#fff"><circle cx="165" cy="90" r="70"/><circle cx="117" cy="358" r="117"/><path d="M99 66 235 90V358L7 318Z"/><circle cx="347" cy="90" r="70"/><circle cx="395" cy="358" r="117"/><path d="M413 66 277 90V358L505 318Z"/><path d="M230 212h52v130h-52z"/></g><circle cx="117" cy="358" r="75"/><circle cx="395" cy="358" r="75"/></mask><rect width="512" height="512" fill="currentColor" mask="url(#logoMask)"/></svg>TimaSeaks</div>
 
     <nav class="nav" aria-label="Markets">
       <div class="nav-label">Markets</div>
@@ -36,17 +37,7 @@
     </nav>
 
     <div class="sidebar-foot">
-      <div class="nav-label">Background</div>
-      <div class="bg-switch" id="bgSwitch" role="group" aria-label="Background">
-        <button class="bg-option" data-bg="fog" aria-pressed="false">Fog</button>
-        <button class="bg-option" data-bg="topology" aria-pressed="false">Topology</button>
-        <button class="bg-option" data-bg="off" aria-pressed="false">Off</button>
-      </div>
-      <button class="nav-item" id="settingsBtn">
-        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
-        <span>Data settings</span>
-      </button>
-      <p class="sources">Prices from CoinGecko and Alpha Vantage. Assets without a live source use demo data.</p>
+      <p class="sources">Crypto from CoinGecko and Coinbase. Stocks and ETFs from Yahoo Finance through server.py, or Twelve Data and Finnhub with keys.</p>
     </div>
   </aside>
   <div class="scrim" id="scrim"></div>
@@ -73,6 +64,9 @@
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>
         <span id="refreshLabel">Refresh</span>
       </button>
+      <button class="icon-btn settings-btn" id="settingsBtn" aria-label="Settings" title="Settings">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
+      </button>
     </header>
 
     <main class="content">
@@ -83,6 +77,7 @@
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
         Signals are computed from past prices only. They are not financial advice, and past performance does not predict future results.
       </p>
+      <div class="demo-notice" id="demoNotice" role="status" hidden></div>
 
       <div class="workspace" id="workspace">
         <section class="panel list-panel" aria-label="Assets">
@@ -100,13 +95,19 @@
                 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1"/><path d="M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4"/></svg>
                 Portfolio<span class="tab-count" id="countPortfolio"></span>
               </button>
+              <button class="list-tab" role="tab" data-view="simulator" aria-selected="false">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v16a2 2 0 0 0 2 2h16"/><path d="m19 9-5 5-4-4-3 3"/></svg>
+                Simulator<span class="tab-count" id="countSimulator"></span>
+              </button>
             </div>
             <div class="scan-status" id="scanStatus" hidden></div>
             <div class="portfolio-summary" id="portfolioSummary" hidden></div>
+            <div class="portfolio-summary sim-summary" id="simSummary" hidden></div>
           </div>
           <ul class="asset-list" id="assetList"></ul>
         </section>
         <section class="panel detail-panel" id="detail" aria-live="polite" hidden></section>
+        <aside class="panel sim-panel" id="simPanel" aria-label="Simulator" hidden></aside>
       </div>
     </main>
   </div>
@@ -114,14 +115,40 @@
 
 <dialog id="settings">
   <form method="dialog" class="settings-form">
-    <h3>Data settings</h3>
+    <h3>Settings</h3>
+
+    <div class="set-group">
+      <div class="set-title">Appearance</div>
+      <div class="set-row">
+        <span>Background</span>
+        <div class="bg-switch" id="bgSwitch" role="group" aria-label="Background">
+          <button type="button" class="bg-option" data-bg="fog" aria-pressed="false">Fog</button>
+          <button type="button" class="bg-option" data-bg="topology" aria-pressed="false">Topology</button>
+          <button type="button" class="bg-option" data-bg="off" aria-pressed="false">Off</button>
+        </div>
+      </div>
+      <label class="set-row toggle-row">
+        <span>Mouse trail<span class="hint">A white line that follows your cursor and fades</span></span>
+        <input type="checkbox" role="switch" class="switch" id="trailToggle" />
+      </label>
+    </div>
+
+    <div class="set-group">
+      <div class="set-title">Data</div>
     <p class="muted">
-      Crypto prices load live from CoinGecko with no key. For real stock and ETF prices, paste a free
-      <a href="https://www.alphavantage.co/support/#api-key" target="_blank" rel="noopener">Alpha Vantage</a> key.
-      Without one, stocks and ETFs use demo data. The key stays in this browser.
+      Crypto is real and live with no key: history from CoinGecko, every trade from Coinbase.
+      Stocks and ETFs need two free keys. Without them they use demo data. Keys stay in this browser.
     </p>
-    <label>Alpha Vantage API key
-      <input id="avKey" type="password" placeholder="Leave blank for demo data" />
+    <label>Twelve Data API key <span class="hint">Real price history for stocks and ETFs.
+      <a href="https://twelvedata.com/register" target="_blank" rel="noopener">Get a free key</a></span>
+      <input id="tdKey" type="password" autocomplete="off" placeholder="For real stock and ETF history" />
+    </label>
+    <label>Finnhub API key <span class="hint">Live stock and ETF prices as they trade, up to 50 symbols.
+      <a href="https://finnhub.io/register" target="_blank" rel="noopener">Get a free key</a></span>
+      <input id="fhKey" type="password" autocomplete="off" placeholder="For live stock and ETF prices" />
+    </label>
+    <label>Alpha Vantage API key <span class="hint">Older option, 25 requests a day. Used only without a Twelve Data key</span>
+      <input id="avKey" type="password" autocomplete="off" placeholder="Optional" />
     </label>
     <label>Bot endpoint
       <input id="botUrl" type="url" placeholder="http://localhost:8000/predict" />
@@ -130,16 +157,20 @@
       Optional. When set, each asset's price history is sent to this URL and the bot's answer replaces the built-in model.
       The request and response format is in <code>README.md</code>.
     </p>
+    </div>
     <div class="row">
-      <button class="btn secondary" value="cancel">Cancel</button>
+      <button class="btn secondary" value="cancel">Close</button>
       <button class="btn primary" id="saveSettings" value="save">Save</button>
     </div>
   </form>
 </dialog>
 
 <script src="js/background.js"></script>
+<script src="js/trail.js"></script>
 <script src="js/tickers.js"></script>
+<script src="js/config.js"></script>
 <script src="js/data.js"></script>
+<script src="js/live.js"></script>
 <script src="js/strategy.js"></script>
 <script src="js/chart.js"></script>
 <script src="js/app.js"></script>

@@ -94,9 +94,130 @@ async function loadEquity(symbol, assetClass, apiKey) {
   return out;
 }
 
+// ---- Coinbase: real crypto candles with no key (up to 300 per request) ----
+async function coinbaseCandles(symbol, granularity) {
+  const res = await fetch(`https://api.exchange.coinbase.com/products/${encodeURIComponent(symbol)}-USD/candles?granularity=${granularity}`);
+  if (!res.ok) throw new Error('Coinbase ' + res.status);
+  const rows = await res.json(); // [time, low, high, open, close, volume], newest first
+  if (!Array.isArray(rows) || !rows.length) throw new Error('Coinbase: no data');
+  return rows.slice().reverse();
+}
+async function loadCryptoCoinbase(symbol) {
+  const key = 'px:crypto:365:' + symbol.toLowerCase();
+  const cached = cacheGet(key, CACHE_MINUTES.crypto);
+  if (cached) return cached;
+  const rows = await coinbaseCandles(symbol, 86400);
+  if (rows.length < 60) throw new Error('Not enough history');
+  const out = { closes: rows.map(r => r[4]), dates: rows.map(r => new Date(r[0] * 1000).toISOString().slice(0, 10)), source: 'live' };
+  cacheSet(key, out);
+  return out;
+}
+async function loadCryptoIntradayCoinbase(asset, range) {
+  const rows = await coinbaseCandles(asset.symbol, range === '1d' ? 300 : 3600);
+  const from = Date.now() / 1000 - (range === '1d' ? 1 : 5) * 86400;
+  const keep = rows.filter(r => r[0] >= from);
+  if (keep.length < 10) throw new Error('Not enough intraday data');
+  return { closes: keep.map(r => r[4]), dates: keep.map(r => new Date(r[0] * 1000).toISOString()), source: 'live' };
+}
+
+// ---- server.py: real Yahoo Finance prices with no key, when the site runs through it ----
+// Real stock prices with no key in the browser: server.py on this computer, or the Cloudflare Worker
+// (PRICE_API in js/config.js) on the public site. Whichever answers first is used.
+let serverAvailable = false, apiBase = '';
+const serverReady = (async () => {
+  const bases = [];
+  if (location.protocol.startsWith('http')) bases.push('');
+  if (typeof PRICE_API === 'string' && PRICE_API) bases.push(PRICE_API.replace(/\/$/, ''));
+  for (const base of bases) {
+    try {
+      const j = await (await fetch(base + '/api/ping')).json();
+      if (j?.ok) { apiBase = base; return (serverAvailable = true); }
+    } catch (_) { /* not there: try the next one */ }
+  }
+  return false;
+})();
+
+async function serverChart(symbol, range, interval) {
+  const res = await fetch(`${apiBase}/api/chart?symbol=${encodeURIComponent(symbol)}&range=${range}&interval=${interval}`);
+  const json = await res.json();
+  if (!res.ok || json.error || !json.closes?.length) throw new Error('server.py: ' + (json.error || res.status));
+  return json;
+}
+async function loadEquityServer(symbol, assetClass) {
+  const key = 'px:eq:' + symbol;
+  const cached = cacheGet(key, 10);
+  if (cached) return cached;
+  const out = await serverChart(symbol, '1y', '1d');
+  if (out.closes.length < 60) throw new Error('Not enough history');
+  cacheSet(key, out);
+  return out;
+}
+async function loadEquityIntradayServer(asset, range) {
+  const out = await serverChart(asset.symbol, range, range === '1d' ? '5m' : '15m');
+  if (range === '5d') return out;
+  // 1D: only the latest trading day
+  const day = d => new Date(d).toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
+  const last = day(out.dates.at(-1));
+  const keep = out.dates.map(d => day(d) === last);
+  return { closes: out.closes.filter((_, i) => keep[i]), dates: out.dates.filter((_, i) => keep[i]), source: 'live' };
+}
+
+// ---- Twelve Data: real daily and intraday stock and ETF prices (free key, 8 requests a minute) ----
+const tdCalls = [];
+async function tdFetch(params, apiKey) {
+  // stay under the free plan's 8 requests per minute: wait for a slot instead of getting refused
+  for (;;) {
+    while (tdCalls.length && Date.now() - tdCalls[0] > 61000) tdCalls.shift();
+    if (tdCalls.length < 8) break;
+    await new Promise(r => setTimeout(r, 61000 - (Date.now() - tdCalls[0]) + 50));
+  }
+  tdCalls.push(Date.now());
+  const qs = new URLSearchParams({ ...params, apikey: apiKey });
+  const res = await fetch('https://api.twelvedata.com/time_series?' + qs);
+  const json = await res.json();
+  if (json.status === 'error' || !json.values) throw new Error('Twelve Data: ' + (json.message || res.status));
+  return json.values.slice().reverse(); // oldest first
+}
+
+async function loadEquityTD(symbol, assetClass, apiKey) {
+  const key = 'px:eq:' + symbol;
+  const cached = cacheGet(key, CACHE_MINUTES[assetClass]);
+  if (cached) return cached;
+  const values = await tdFetch({ symbol, interval: '1day', outputsize: 365 }, apiKey);
+  if (values.length < 60) throw new Error('Not enough history');
+  const out = { closes: values.map(v => +v.close), dates: values.map(v => v.datetime.slice(0, 10)), source: 'live' };
+  cacheSet(key, out);
+  return out;
+}
+
+async function loadEquityIntradayTD(asset, range, apiKey) {
+  const key = `px:intra:${range}:eq:${asset.symbol}`;
+  const cached = cacheGet(key, 5);
+  if (cached) return cached;
+  const cfg = range === '1d' ? { interval: '5min', outputsize: 200, keep: 1 } : { interval: '1h', outputsize: 60, keep: 5 };
+  let values = await tdFetch({ symbol: asset.symbol, interval: cfg.interval, outputsize: cfg.outputsize, timezone: 'UTC' }, apiKey);
+  const day = v => new Date(v.datetime.replace(' ', 'T') + 'Z').toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
+  const days = [...new Set(values.map(day))].slice(-cfg.keep);
+  values = values.filter(v => days.includes(day(v)));
+  const out = {
+    closes: values.map(v => +v.close),
+    dates: values.map(v => new Date(v.datetime.replace(' ', 'T') + 'Z').toISOString()),
+    source: 'live',
+  };
+  cacheSet(key, out);
+  return out;
+}
+
 async function loadHistory(asset, settings) {
   try {
-    if (asset.class === 'crypto') return await loadCrypto(asset.symbol, asset.id);
+    if (asset.class === 'crypto') {
+      // Coinbase first (exact coin, no key), then Yahoo through server.py, then CoinGecko, which rate-limits often
+      try { return await loadCryptoCoinbase(asset.symbol); } catch (e) { console.warn(asset.symbol, e.message); }
+      if (await serverReady) try { return await loadEquityServer(asset.symbol + '-USD', 'crypto'); } catch (e) { console.warn(asset.symbol, e.message); }
+      return await loadCrypto(asset.symbol, asset.id);
+    }
+    if (await serverReady) return await loadEquityServer(asset.symbol, asset.class);
+    if (settings.tdKey) return await loadEquityTD(asset.symbol, asset.class, settings.tdKey);
     if (settings.avKey) return await loadEquity(asset.symbol, asset.class, settings.avKey);
   } catch (err) {
     console.warn(`Live data failed for ${asset.symbol}, using demo data:`, err.message);
@@ -195,7 +316,12 @@ function demoIntraday(asset, range, dailyCloses) {
 
 async function loadIntraday(asset, range, settings, dailyCloses) {
   try {
-    if (asset.class === 'crypto') return await loadCryptoIntraday(asset, range);
+    if (asset.class === 'crypto') {
+      try { return await loadCryptoIntradayCoinbase(asset, range); } catch (e) { console.warn(asset.symbol, e.message); }
+      return await loadCryptoIntraday(asset, range);
+    }
+    if (await serverReady) return await loadEquityIntradayServer(asset, range);
+    if (settings.tdKey) return await loadEquityIntradayTD(asset, range, settings.tdKey);
     if (settings.avKey) return await loadEquityIntraday(asset, range, settings.avKey);
   } catch (err) {
     console.warn(`Live ${range} data failed for ${asset.symbol}, using demo data:`, err.message);

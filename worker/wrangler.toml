@@ -1,0 +1,12 @@
+name = "timaseaks-api"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+[vars]
+# Sites allowed to use this API. localhost is always allowed for testing.
+ALLOWED_ORIGINS = "https://timaseaks.xyz,https://www.timaseaks.xyz"
+
+# Secrets, set once with:
+#   npx wrangler secret put TWELVE_DATA_KEY
+#   npx wrangler secret put FINNHUB_KEY

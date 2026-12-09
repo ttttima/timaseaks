@@ -5,8 +5,8 @@ const DEFAULT_WATCHLIST = [
 ];
 const CLASS_LABEL = { crypto: 'Crypto', etf: 'ETF', stock: 'Stock' };
 const MARKET_TITLE = { all: 'All markets', crypto: 'Crypto', etf: 'ETFs', stock: 'Stocks' };
-const LIST_TITLE = { watchlist: 'My watchlist', suggested: 'Suggested by bot', portfolio: 'My portfolio' };
-const VIEWS = ['watchlist', 'suggested', 'portfolio'];
+const LIST_TITLE = { watchlist: 'My watchlist', suggested: 'Suggested by bot', portfolio: 'My portfolio', simulator: 'Simulator' };
+const VIEWS = ['watchlist', 'suggested', 'portfolio', 'simulator'];
 
 // What the bot scans for suggestions: popular names across the three markets
 const SUGGEST_UNIVERSE = [
@@ -42,10 +42,15 @@ const state = {
   range: 'all',         // chart range, everything by default
   chart: null,          // what the chart last drew, for redraws on resize
   detailKey: null,      // which asset the detail panel currently shows
-  view: ['suggested', 'portfolio'].includes(localStorage.getItem('listView')) ? localStorage.getItem('listView') : 'watchlist',
+  view: ['suggested', 'portfolio', 'simulator'].includes(localStorage.getItem('listView')) ? localStorage.getItem('listView') : 'watchlist',
+  // Pretend money traded at real prices: { start, cash, lots: [{ id, symbol, class, name, coinId, qty, price, t }] }
+  sim: JSON.parse(localStorage.getItem('sim') || 'null') || { start: 10000, cash: 10000, lots: [] },
+  simResetArmed: false,
   // Every buy you record: { id, symbol, class, name, coinId, qty, price, date }
   lots: JSON.parse(localStorage.getItem('holdings') || '[]'),
   removedLot: null,     // the last buy you removed, so it can be undone
+  live: {},             // key -> { price, t } from the live streams
+  preview: null,        // an asset opened from search but not saved; shown until you look at something else
   scan: { running: false, done: 0, total: 0, at: null }, // the bot's scan for suggestions
   listAnimAt: performance.now(), // when the list last started its cascade
   ratingSeen: {},       // key -> rating last shown, so a new or changed rating can pop
@@ -108,7 +113,7 @@ const saveLots = () => localStorage.setItem('holdings', JSON.stringify(state.lot
 const lotAsset = l => ({ symbol: l.symbol, class: l.class, ...(l.name ? { name: l.name } : {}), ...(l.coinId ? { id: l.coinId } : {}) });
 const lotsOf = k => state.lots.filter(l => keyOf(l) === k);
 const priceOf = k => state.results[k]?.history.closes.at(-1);
-const fmtMoney = v => '$' + (Math.abs(v) >= 1 || v === 0
+const fmtMoney = v => '$' + (Math.abs(v) >= 0.01 || v === 0
   ? Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : Math.abs(v).toPrecision(3));
 const fmtSignedMoney = v => (v >= 0 ? '+' : '−') + fmtMoney(v);
 const fmtQty = v => v.toLocaleString('en-US', { maximumFractionDigits: 8 });
@@ -125,6 +130,23 @@ function position(lots) {
   }
   return { qty, cost, value: priced ? value : null, gain: priced ? value - cost : null, pct: priced && cost ? (value / cost - 1) * 100 : null };
 }
+const saveSim = () => localStorage.setItem('sim', JSON.stringify(state.sim));
+const assetsOfLots = lots => {
+  const seen = new Map();
+  lots.forEach(l => { if (!seen.has(keyOf(l))) seen.set(keyOf(l), lotAsset(l)); });
+  return [...seen.values()];
+};
+const simAssets = () => assetsOfLots(state.sim.lots);
+const simLotsOf = k => state.sim.lots.filter(l => keyOf(l) === k);
+const isHoldView = () => state.view === 'portfolio' || state.view === 'simulator';
+const viewLotsOf = k => (state.view === 'simulator' ? simLotsOf(k) : lotsOf(k));
+// what the pretend account is worth right now: cash plus every open trade at the live price
+function simTotals(filter = () => true) {
+  const pos = position(state.sim.lots.filter(filter));
+  const total = pos.value == null ? null : state.sim.cash + position(state.sim.lots).value;
+  return { ...pos, total, gainTotal: total == null ? null : total - state.sim.start, pctTotal: total == null ? null : (total / state.sim.start - 1) * 100 };
+}
+
 const heldAssets = () => {
   const seen = new Map();
   state.lots.forEach(l => { if (!seen.has(keyOf(l))) seen.set(keyOf(l), lotAsset(l)); });
@@ -141,6 +163,7 @@ async function analyze(asset) {
   }
   pred = pred || predict(history.closes);
   state.results[keyOf(asset)] = { history, pred, bt: backtest(history.closes) };
+  applyLive(keyOf(asset));
 }
 
 let queue = Promise.resolve(), pending = 0;
@@ -157,7 +180,7 @@ function enqueue(job) {
 // Sequential to stay inside free API rate limits; render as each one arrives.
 const refreshAll = () => enqueue(async () => {
   const seen = new Set();
-  const assets = [...state.watchlist, ...heldAssets()].filter(a => !seen.has(keyOf(a)) && seen.add(keyOf(a)));
+  const assets = [...state.watchlist, ...heldAssets(), ...simAssets(), ...(state.preview ? [state.preview] : [])].filter(a => !seen.has(keyOf(a)) && seen.add(keyOf(a)));
   for (const asset of assets) {
     try { await analyze(asset); } catch (e) { console.error(asset.symbol, e); }
     render();
@@ -175,10 +198,11 @@ const scanSuggestions = () => {
       const k = keyOf(asset);
       if (!state.results[k]) {
         // Only prices that aren't saved yet hit the network; space those out for the free services' rate limits
-        const cacheKey = asset.class === 'crypto' ? 'px:crypto:365:' + (asset.id || asset.symbol.toLowerCase()) : 'px:eq:' + asset.symbol;
-        const fetches = (asset.class === 'crypto' || state.settings.avKey) && !cacheGet(cacheKey, CACHE_MINUTES[asset.class]);
+        const cacheKey = asset.class === 'crypto' ? 'px:crypto:365:' + asset.symbol.toLowerCase() : 'px:eq:' + asset.symbol;
+        const fetches = (asset.class === 'crypto' || serverAvailable || state.settings.tdKey || state.settings.avKey) && !cacheGet(cacheKey, CACHE_MINUTES[asset.class]);
         try { await analyze(asset); } catch (e) { console.error(asset.symbol, e); }
-        if (fetches) await pause(asset.class === 'crypto' ? 2500 : 12500); // CoinGecko ~30/min, Alpha Vantage 5/min
+        // Coinbase ~10/s, Alpha Vantage 5/min; Twelve Data paces itself in data.js
+        if (fetches) await pause(asset.class === 'crypto' ? 400 : serverAvailable ? 200 : state.settings.tdKey ? 0 : 12500);
       }
       state.scan.done++;
       render();
@@ -192,38 +216,46 @@ const scanSuggestions = () => {
 // ---- List ----
 const inClass = a => state.filter === 'all' || a.class === state.filter;
 const isSaved = k => state.watchlist.some(a => keyOf(a) === k);
-const assetByKey = k => state.watchlist.find(a => keyOf(a) === k) || SUGGEST_UNIVERSE.find(a => keyOf(a) === k) || heldAssets().find(a => keyOf(a) === k);
+const previewing = () => (state.preview && state.view === 'watchlist' && !isSaved(keyOf(state.preview)) ? state.preview : null);
+const assetByKey = k => state.watchlist.find(a => keyOf(a) === k) || (state.preview && keyOf(state.preview) === k ? state.preview : null) || SUGGEST_UNIVERSE.find(a => keyOf(a) === k) || heldAssets().find(a => keyOf(a) === k) || simAssets().find(a => keyOf(a) === k);
 const suggestions = () => SUGGEST_UNIVERSE.filter(a => (state.results[keyOf(a)]?.pred.score ?? -Infinity) >= SUGGEST_MIN);
-const baseAssets = () => (state.view === 'suggested' ? suggestions() : state.view === 'portfolio' ? heldAssets() : state.watchlist);
+const baseAssets = () => (state.view === 'suggested' ? suggestions() : state.view === 'portfolio' ? heldAssets() : state.view === 'simulator' ? simAssets() : state.watchlist);
 function visibleAssets() {
   const scoreOf = a => state.results[keyOf(a)]?.pred.score ?? -Infinity;
-  const valueOf = a => position(lotsOf(keyOf(a))).value ?? -Infinity;
-  return baseAssets()
+  const valueOf = a => position(viewLotsOf(keyOf(a))).value ?? -Infinity;
+  const sorted = baseAssets()
     .filter(inClass)
     // your biggest holding first; otherwise strongest buy at the top, strongest sell at the bottom
-    .sort(state.view === 'portfolio' ? (a, b) => valueOf(b) - valueOf(a) : (a, b) => scoreOf(b) - scoreOf(a));
+    .sort(isHoldView() ? (a, b) => valueOf(b) - valueOf(a) : (a, b) => scoreOf(b) - scoreOf(a));
+  const p = previewing();
+  return p ? [p, ...sorted] : sorted; // a searched asset sits on top until you save it or move on
 }
 
 function render() {
+  live.sync(liveAssets(), state.settings);
   renderNav();
   renderHeader();
 
   $('#assetList').innerHTML = visibleAssets().map((a, i) => {
     const k = keyOf(a), r = state.results[k], m = rowMotion(i);
     const rm = r ? ratingMotion(k, ratingOf(r.pred.score).key) : null;
-    return `<li class="item${m.cls}${state.view === 'portfolio' ? ' holding' : ''} ${state.selected === k ? 'selected' : ''}" style="${m.style}" data-key="${k}" tabindex="0" role="button"
+    const isPreview = previewing() === a;
+    return `<li class="item${m.cls}${isHoldView() ? ' holding' : ''}${isPreview ? ' preview' : ''} ${state.selected === k ? 'selected' : ''}" style="${m.style}" data-key="${k}" tabindex="0" role="button"
         aria-expanded="${state.selected === k}" aria-label="${a.symbol}, ${r ? ratingOf(r.pred.score).label : 'loading'}">
       <div class="item-main">
-        <div><span class="sym">${a.symbol}</span>${r ? demoTag(r) : ''}${r?.pred.fromBot ? '<span class="tag">bot</span>' : ''}</div>
-        <div class="sub">${state.view === 'portfolio' ? holdingSub(a) : nameOf(a)}</div>
+        <div><span class="sym">${a.symbol}</span>${r ? demoTag(r) : ''}${r?.pred.fromBot ? '<span class="tag">bot</span>' : ''}${isPreview ? '<span class="tag">not saved</span>' : ''}</div>
+        <div class="sub">${isHoldView() ? holdingSub(a) : nameOf(a)}</div>
       </div>
-      ${state.view === 'portfolio' ? holdingValue(a) : ''}
+      ${isHoldView() ? holdingValue(a) : ''}
+      ${r ? sparkHtml(r.history, k) : '<span class="spark"></span>'}
       ${r ? ratingHtml(r.pred.score, rm) : '<span class="rating loading">Loading</span>'}
-      ${state.view === 'portfolio' ? '' : starBtn(a)}
+      ${isHoldView() ? '' : starBtn(a)}
     </li>`;
   }).join('') || `<li class="list-empty">${emptyText()}</li>`;
   renderListHead();
   renderBalance();
+  renderSimSummary();
+  if ($('#simBody')) renderSimTrade();
   if ($('#positionBody')) renderPosition();
   document.querySelectorAll('.save-btn').forEach(b => {
     const saved = isSaved(b.dataset.star);
@@ -235,15 +267,38 @@ function render() {
   const open = !!state.selected;
   $('#workspace').classList.toggle('open', open);
   $('#detail').hidden = !open;
+  $('#simPanel').hidden = !open;
   if (open && state.detailKey !== state.selected) renderDetail();
 }
 
+// Mini chart of the last 5 days of daily closes, in every list
+const sparkAt = {};
+function sparkHtml(h, k) {
+  // draw the line in once, when it first appears; later re-renders continue or skip the animation
+  const now = performance.now(), since = now - (sparkAt[k] ??= now), draw = since < 700;
+  const last = toDate(h.dates.at(-1)), from = last - 5 * 864e5;
+  let i = h.dates.length - 1;
+  while (i > 0 && toDate(h.dates[i - 1]) >= from) i--;
+  const pts = h.closes.slice(Math.max(0, i - 1)); // include the close just before, so the line covers 5 full days
+  if (pts.length < 2) return '<span class="spark"></span>';
+  const W = 64, H = 22, lo = Math.min(...pts), hi = Math.max(...pts), span = hi - lo || 1;
+  const xy = pts.map((v, j) => [(j / (pts.length - 1)) * W, 1 + (H - 2) * (1 - (v - lo) / span)]);
+  const d = xy.map(([x, y], j) => `${j ? 'L' : 'M'}${x.toFixed(1)} ${y.toFixed(1)}`).join('');
+  const chg = (pts.at(-1) / pts[0] - 1) * 100, dir = chg >= 0 ? 'up' : 'down';
+  const [ex, ey] = xy.at(-1);
+  return `<span class="spark ${dir}${draw ? ' draw' : ''}" style="${draw ? `--spark-delay:${-Math.round(since)}ms` : ''}" title="5-day change ${fmtPct(chg)}">
+    <svg viewBox="-2 0 ${W + 4} ${H}" width="${W + 4}" height="${H}" aria-hidden="true">
+      <path d="${d}L${W} ${H}L0 ${H}Z" class="spark-fill"/><path d="${d}" class="spark-line" pathLength="1"/>
+      <circle cx="${ex.toFixed(1)}" cy="${ey.toFixed(1)}" r="2"/></svg>
+    <span class="spark-chg num">${fmtPct(chg)} 5d</span></span>`;
+}
+
 function holdingSub(a) {
-  const pos = position(lotsOf(keyOf(a)));
+  const pos = position(viewLotsOf(keyOf(a)));
   return `${fmtQty(pos.qty)} ${unitsOf(a, pos.qty)}`;
 }
 function holdingValue(a) {
-  const pos = position(lotsOf(keyOf(a)));
+  const pos = position(viewLotsOf(keyOf(a)));
   if (pos.value == null) return '<div class="holding-value"><span class="muted">Loading</span></div>';
   return `<div class="holding-value"><div class="num">${fmtMoney(pos.value)}</div>
     <div class="num small ${pos.gain >= 0 ? 'up' : 'down'}">${fmtPct(pos.pct)}</div></div>`;
@@ -272,6 +327,67 @@ function renderBalance() {
       <span class="num ${pos.gain >= 0 ? 'up' : 'down'}">${fmtSignedMoney(pos.gain)} (${fmtPct(pos.pct)})</span></div>`;
 }
 
+// The pretend account: balance, set starting money, reset
+function renderSimSummary() {
+  const box = $('#simSummary');
+  box.hidden = state.view !== 'simulator';
+  if (box.hidden) return;
+  const t = simTotals(inClass), sim = state.sim;
+  const totalText = t.total == null ? 'Loading prices' : fmtMoney(t.total);
+  const head = `
+    <div class="sum-label">Simulated balance</div>
+    <div class="sum-value num${t.total == null ? ' muted' : ''}" id="simTotal">${totalText}</div>
+    <div class="sum-row"><span>Started with ${fmtMoney(sim.start)}</span>
+      ${t.gainTotal == null ? '' : `<span class="num ${t.gainTotal >= 0 ? 'up' : 'down'}">${fmtSignedMoney(t.gainTotal)} (${fmtPct(t.pctTotal)})</span>`}</div>
+    <div class="sum-row"><span>Cash ${fmtMoney(sim.cash)}</span><span>In trades ${t.value == null ? '…' : fmtMoney(position(sim.lots).value)}</span></div>`;
+  // keep the controls alive while live prices update the numbers, so typing isn't lost
+  if (!box.querySelector('#simControls')) {
+    box.innerHTML = `<div id="simHead"></div>
+      <form class="sim-controls" id="simControls" novalidate>
+        <label for="simStart">Starting balance, USD</label>
+        <div class="sim-row">
+          <input id="simStart" type="text" inputmode="decimal" autocomplete="off" />
+          <button class="btn secondary small-btn" type="submit">Set</button>
+          <button class="btn secondary small-btn reset-btn" type="button" id="simReset">Reset</button>
+        </div>
+        <div class="sim-msg" id="simMsg" role="status"></div>
+      </form>`;
+    $('#simStart').value = sim.start;
+  }
+  $('#simHead').innerHTML = head;
+  const reset = $('#simReset');
+  reset.textContent = state.simResetArmed ? 'Click again to reset' : 'Reset';
+  reset.classList.toggle('armed', state.simResetArmed);
+}
+
+function setSimStart(amount) {
+  const sim = state.sim, spent = sim.start - sim.cash; // money tied up in open trades (at what you paid)
+  if (!(amount > 0)) return 'Enter an amount above 0';
+  if (amount < spent) return `Your open trades cost ${fmtMoney(spent)}. Use Reset to start over with less`;
+  sim.cash = amount - spent; sim.start = amount;
+  saveSim(); render();
+  return `Starting balance set to ${fmtMoney(amount)}`;
+}
+function resetSim() {
+  state.sim = { start: state.sim.start, cash: state.sim.start, lots: [] };
+  state.simResetArmed = false;
+  saveSim(); render();
+}
+$('#simSummary').addEventListener('submit', e => {
+  e.preventDefault();
+  $('#simMsg').textContent = setSimStart(parseNum($('#simStart').value));
+});
+$('#simSummary').addEventListener('click', e => {
+  if (!e.target.closest('#simReset')) return;
+  if (!state.simResetArmed) {
+    state.simResetArmed = true; renderSimSummary();
+    setTimeout(() => { if (state.simResetArmed) { state.simResetArmed = false; renderSimSummary(); } }, 4000);
+    return;
+  }
+  resetSim();
+  $('#simMsg').textContent = `Reset. You have ${fmtMoney(state.sim.cash)} to trade with`;
+});
+
 function starBtn(a) {
   const k = keyOf(a), saved = isSaved(k), pop = state.starPop === k ? ' pop' : '';
   return `<button class="icon-btn star-btn${saved ? ' saved' : ''}${pop}" data-star="${k}" aria-pressed="${saved}"
@@ -281,6 +397,9 @@ function starBtn(a) {
 
 function emptyText() {
   if (state.view === 'watchlist') return 'Nothing saved here yet. Search above, or save one from Suggested by bot';
+  if (state.view === 'simulator') return state.sim.lots.length
+    ? `No simulated ${MARKET_TITLE[state.filter].toLowerCase()} trades`
+    : 'No simulated trades yet. Open an asset in Watchlist or Suggested and press Buy in its Simulator section';
   if (state.view === 'portfolio') return state.lots.length
     ? `You don't hold any ${MARKET_TITLE[state.filter].toLowerCase()}`
     : 'No buys recorded yet. Open any asset and use Add a buy to start tracking your balance';
@@ -298,6 +417,7 @@ function renderListHead() {
   $('#countWatchlist').textContent = state.watchlist.filter(inClass).length;
   $('#countSuggested').textContent = state.scan.at || state.scan.done ? suggestions().filter(inClass).length : '';
   $('#countPortfolio').textContent = state.lots.length ? heldAssets().filter(inClass).length : '';
+  $('#countSimulator').textContent = state.sim.lots.length ? simAssets().filter(inClass).length : '';
   const status = $('#scanStatus');
   status.hidden = state.view !== 'suggested';
   if (status.hidden) return;
@@ -318,6 +438,18 @@ function renderNav() {
 }
 
 function renderHeader() {
+  // say plainly when prices on screen are made up
+  const demo = visibleAssets().filter(x => state.results[keyOf(x)]?.history.source === 'demo');
+  const note = $('#demoNotice');
+  note.hidden = !demo.length;
+  if (demo.length) note.innerHTML = `
+    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
+    <span><strong>${demo.length === 1 ? demo[0].symbol + ' shows' : demo.length + ' assets show'} demo prices, not real ones</strong>
+      (${demo.slice(0, 6).map(x => x.symbol).join(', ')}${demo.length > 6 ? '…' : ''}).
+      ${demo.some(x => x.class !== 'crypto') && !serverAvailable
+        ? 'Start the site with <code>start.bat</code> for real stock prices, or add free keys in Settings'
+        : "The price sources couldn't be reached just now. Press Refresh to try again"}</span>
+    ${demo.some(x => x.class !== 'crypto') && !serverAvailable ? '<button class="btn secondary small-btn" data-open-settings>Add keys</button>' : ''}`;
   const crumbs = [`<button data-crumb="markets">Markets</button>`];
   if (state.filter !== 'all') crumbs.push(`<span>${MARKET_TITLE[state.filter]}</span>`);
   $('#crumbs').innerHTML = crumbs.join(ICON_CHEVRON);
@@ -329,11 +461,17 @@ function renderHeader() {
     ? 'Assets the bot rates buy or strong buy right now. Star the ones you like to save them to your watchlist'
     : state.view === 'portfolio'
       ? `${things} you own, valued at the latest price. Open one to add or remove a buy`
+      : state.view === 'simulator'
+        ? 'Practice with pretend money at real, live prices. See what your trades would be worth if they were real'
       : `${things} you saved, rated from strong sell to strong buy. Select one to see why`;
 }
 
+function dropPreview(keep) {
+  if (state.preview && keyOf(state.preview) !== keep) state.preview = null;
+}
 function selectAsset(k) {
   state.selected = state.selected === k ? null : k; // clicking the open one closes it
+  dropPreview(state.selected);
   state.detailKey = null;
   render();
   if (state.selected && window.matchMedia('(max-width: 900px)').matches) {
@@ -343,15 +481,90 @@ function selectAsset(k) {
 function closeDetail() {
   const k = state.selected;
   state.selected = null; state.detailKey = null;
+  dropPreview(null);
   render();
   document.querySelector(`.item[data-key="${k}"]`)?.focus();
+}
+
+// ---- Live prices: every tick updates today's close, so ratings, charts and balances follow the market ----
+function liveAssets() {
+  const seen = new Map();
+  const add = a => { if (a && !seen.has(keyOf(a))) seen.set(keyOf(a), a); };
+  state.watchlist.forEach(add); heldAssets().forEach(add); simAssets().forEach(add); add(state.preview);
+  if (state.selected) add(assetByKey(state.selected));
+  if (state.view === 'suggested') suggestions().forEach(add);
+  return [...seen.values()];
+}
+const marketDay = (k, t) => new Date(t).toLocaleDateString('en-CA', { timeZone: k.startsWith('crypto:') ? 'UTC' : 'America/New_York' });
+function applyLive(k) {
+  const r = state.results[k], tick = state.live[k];
+  if (!r || !tick || r.history.source !== 'live') return false; // never mix live prices into demo data
+  const h = r.history, day = marketDay(k, tick.t), last = h.dates.at(-1);
+  if (day === last) h.closes[h.closes.length - 1] = tick.price;
+  else if (day > last) { h.closes.push(tick.price); h.dates.push(day); }
+  else return false;
+  return true;
+}
+function liveText(k) {
+  const tick = state.live[k];
+  if (!tick || state.results[k]?.history.source !== 'live') return '';
+  return `<span class="live-dot" aria-hidden="true"></span>Live, ${fmtTime(new Date(tick.t))}:${String(new Date(tick.t).getSeconds()).padStart(2, '0')}`;
+}
+
+const liveDirty = new Set();
+live.onTick((k, price, t) => {
+  const prev = state.live[k];
+  if (prev && prev.t > t) return;
+  state.live[k] = { price, t };
+  liveDirty.add(k);
+});
+setInterval(() => {
+  if (!liveDirty.size) return;
+  let changed = false;
+  const now = Date.now();
+  for (const k of liveDirty) {
+    if (!applyLive(k)) continue;
+    changed = true;
+    const r = state.results[k];
+    // re-score at most every 10s per asset; a bot's answer is left alone
+    if (!r.pred.fromBot && !(now - (r.scoredAt || 0) < 10000)) { r.pred = predict(r.history.closes); r.scoredAt = now; }
+  }
+  liveDirty.clear();
+  if (!changed) return;
+  // don't rebuild the list under someone using it with the keyboard
+  if (!document.activeElement?.closest('#assetList')) render();
+  else { renderBalance(); renderSimSummary(); if ($('#positionBody')) renderPosition(); if ($('#simBody')) renderSimTrade(); }
+  updateDetailLive();
+}, 1500);
+
+function updateDetailLive() {
+  const k = state.selected, r = state.results[k];
+  if (!r || state.detailKey !== k || !state.live[k]) return;
+  const price = r.history.closes.at(-1), dayChg = (price / r.history.closes.at(-2) - 1) * 100;
+  const big = $('#bigPrice');
+  if (big && big.textContent !== '$' + fmtPrice(price)) {
+    const up = price >= parseFloat(big.textContent.replace(/[$,]/g, ''));
+    big.textContent = '$' + fmtPrice(price);
+    big.classList.remove('tick-up', 'tick-down'); void big.offsetWidth; big.classList.add(up ? 'tick-up' : 'tick-down');
+  }
+  const chg = $('#dayChg');
+  if (chg) { chg.textContent = `${fmtPct(dayChg)} vs previous close`; chg.className = `sub num ${dayChg >= 0 ? 'up' : 'down'}`; }
+  const stamp = $('#liveStamp');
+  if (stamp) stamp.innerHTML = liveText(k);
+  if (state.chart?.pin != null) renderPin();
+  // move the last point of a daily chart, unless you're reading or dragging it
+  const ch = state.chart;
+  if (ch && !ch.intraday && !drag && !document.querySelector('.chart-area:hover')) {
+    const s = ch.series;
+    if (s.dates.at(-1) === r.history.dates.at(-1) && s.closes.at(-1) !== price) { s.closes[s.closes.length - 1] = price; paintChart(); }
+  }
 }
 
 // ---- Detail on the right ----
 function renderDetail() {
   const r = state.results[state.selected];
   const asset = assetByKey(state.selected);
-  if (!r || !asset) { $('#detail').innerHTML = '<div class="empty">Loading</div>'; return; }
+  if (!r || !asset) { $('#detail').innerHTML = '<div class="empty">Loading</div>'; $('#simPanel').innerHTML = ''; return; }
   state.detailKey = state.selected;
   const { history, pred, bt } = r;
   const price = history.closes.at(-1);
@@ -367,11 +580,11 @@ function renderDetail() {
           <button class="save-btn${isSaved(keyOf(asset)) ? ' saved' : ''}" data-star="${keyOf(asset)}" aria-pressed="${isSaved(keyOf(asset))}">
             ${ICON_STAR}<span>${isSaved(keyOf(asset)) ? 'Saved' : 'Save'}</span></button>
         </div>
-        <div class="sub">${nameOf(asset)} · ${CLASS_LABEL[asset.class]} · ${source}, close ${lastDate}</div>
+        <div class="sub">${nameOf(asset)} · ${CLASS_LABEL[asset.class]} · <span id="liveStamp">${liveText(state.selected) || `${source}, close ${lastDate}`}</span></div>
       </div>
       <div class="detail-price">
         <div class="big-price" id="bigPrice">$${fmtPrice(price)}</div>
-        <div class="sub num ${dayChg >= 0 ? 'up' : 'down'}">${fmtPct(dayChg)} vs previous close</div>
+        <div class="sub num ${dayChg >= 0 ? 'up' : 'down'}" id="dayChg">${fmtPct(dayChg)} vs previous close</div>
       </div>
       <button class="icon-btn close-btn" id="closeDetail" aria-label="Close details">${ICON_X}</button>
     </div>
@@ -389,8 +602,10 @@ function renderDetail() {
       <div class="range-change" id="rangeChange"></div>
     </div>
     <div class="legend" id="legend"></div>
+    <div class="pin-info" id="pinInfo" hidden></div>
     <div class="chart-area">
       <canvas id="priceChart" class="chart"></canvas>
+      <div class="pin-layer" aria-hidden="true" hidden><div class="pin-x"></div><div class="pin-dot"></div></div>
       <div class="hover-layer" aria-hidden="true">
         <div class="hv-x"></div><div class="hv-y"></div><div class="hv-dot"></div>
         <div class="hv-tag"></div>
@@ -398,12 +613,9 @@ function renderDetail() {
       </div>
       <div class="chart-loading" id="chartLoading" hidden>Loading prices</div>
     </div>
-    <div id="rsiBlock">
-      <div class="legend" style="margin-top:20px"><span>RSI 14, overbought above 70, oversold below 30</span></div>
-      <canvas id="rsiChart" class="chart"></canvas>
-    </div>
 
-    <section class="position" aria-labelledby="positionTitle">
+    <div class="trade-grid">
+    <section class="position trade-card" aria-labelledby="positionTitle">
       <div class="position-head">
         <h3 id="positionTitle">Your position</h3>
         <button class="btn secondary small-btn" id="addBuyToggle" aria-expanded="false" aria-controls="buyForm">
@@ -431,6 +643,8 @@ function renderDetail() {
       </form>
     </section>
 
+    </div>
+
     <div class="detail-cols">
       <div>
         <h3>Why it's rated ${ratingOf(pred.score).label.toLowerCase()}</h3>
@@ -455,6 +669,33 @@ function renderDetail() {
     </div>`;
 
   renderPosition();
+  $('#simPanel').innerHTML = `
+    <section class="sim-trade" aria-labelledby="simTitle">
+      <div class="position-head">
+        <h3 id="simTitle">Simulator</h3>
+        <button class="btn primary small-btn" id="simBuyToggle" aria-expanded="false" aria-controls="simForm">Buy</button>
+      </div>
+      <div id="simBody"></div>
+      <form class="sim-form" id="simForm" hidden novalidate>
+        <div class="sim-form-top"><span>Live price <b class="num" id="simDlgPrice"></b></span><span>Cash <b class="num" id="simDlgCash"></b></span></div>
+        <label for="simAmount">How much, USD</label>
+        <input id="simAmount" type="text" inputmode="decimal" autocomplete="off" placeholder="100" />
+        <div class="chips" role="group" aria-label="Part of your cash">
+          <button type="button" class="chip-btn" data-part="0.1">10%</button>
+          <button type="button" class="chip-btn" data-part="0.25">25%</button>
+          <button type="button" class="chip-btn" data-part="0.5">50%</button>
+          <button type="button" class="chip-btn" data-part="1">Max</button>
+        </div>
+        <div class="sim-preview num" id="simPreview"></div>
+        <span class="buy-error" id="simError" role="alert"></span>
+        <div class="sim-actions">
+          <button class="btn secondary" type="button" id="simCancel">Cancel</button>
+          <button class="btn primary" type="submit">Buy at live price</button>
+        </div>
+      </form>
+    </section>
+`;
+  renderSimTrade();
   countUp($('#bigPrice'), price, v => '$' + fmtPrice(v), price * 0.9);
   countUp($('#scoreNum'), pred.score, v => fmtScore(Math.round(v)), 0, 900);
   countUp($('#btStrategy'), bt.strategy, fmtPct, 0, 900);
@@ -489,17 +730,16 @@ async function drawRange() {
     rsiVals = r.pred.indicators.rsi.slice(start);
   }
 
-  state.chart = { series, ind, rsiVals, intraday, view: { s: 0, e: series.closes.length - 1 } };
+  state.chart = { series, ind, rsiVals, intraday, view: { s: 0, e: series.closes.length - 1 }, pin: null };
   paintChart();
   replay($('#priceChart'), 'reveal');
-  if (rsiVals) replay($('#rsiChart'), 'reveal');
+  renderPin(); // a new range clears the comparison
   replay($('#rangeChange'), 'swap');
 
   const c = series.closes, chg = (c.at(-1) / c[0] - 1) * 100;
   const days = Math.round((toDate(series.dates.at(-1)) - toDate(series.dates[0])) / 86400000);
   const when = range === 'all' ? `over ${days} days of history` : RANGE_TEXT[range];
   $('#rangeChange').innerHTML = `<b class="${chg >= 0 ? 'up' : 'down'}">${fmtPct(chg)}</b> ${when}${series.source === 'demo' && intraday ? ' · demo data' : ''}`;
-  $('#rsiBlock').hidden = !rsiVals;
   updateZoomUi();
 }
 
@@ -517,7 +757,7 @@ function updateZoomUi() {
   if (!ch || !legend) return;
   const zoomed = isZoomed(ch);
   legend.innerHTML = (ch.intraday ? '<span>Intraday prices</span>' : '')
-    + `<span class="zoom-hint">${zoomed ? 'Drag to move, double-click to reset' : 'Scroll on the chart to zoom'}</span>`
+    + `<span class="zoom-hint">${zoomed ? 'Drag to move, double-click to reset' : 'Scroll on the chart to zoom'}. Click a point to compare it with now</span>`
     + (zoomed ? '<button class="zoom-reset" id="zoomReset">Reset zoom</button>' : '');
   $('.chart-area')?.classList.toggle('zoomed', zoomed);
 }
@@ -529,8 +769,129 @@ function paintChart() {
   ch.vis = { closes: ch.series.closes.slice(a, b + 1), dates: ch.series.dates.slice(a, b + 1), offset: a };
   // price line only, no averages
   ch.geom = drawPriceChart($('#priceChart'), ch.vis, null, axisFormat(ch.vis.dates, ch.intraday), 280);
-  if (ch.rsiVals) drawRsiChart($('#rsiChart'), ch.rsiVals.slice(a, b + 1));
+  drawPin();
 }
+
+// ---- Click a point: how much it has moved from then to the live price ----
+function pinDate(ch, i) {
+  const d = toDate(ch.series.dates[i]);
+  return ch.intraday ? `${fmtDay(d)}, ${fmtTime(d)}` : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+}
+function drawPin() {
+  const ch = state.chart, g = ch?.geom, layer = $('.pin-layer');
+  if (!layer) return;
+  const vi = ch?.pin == null ? -1 : ch.pin - ch.vis.offset;
+  layer.hidden = !g || vi < 0 || vi >= g.n; // off screen when zoomed elsewhere
+  if (layer.hidden) return;
+  const px = g.x(vi), py = g.y(ch.vis.closes[vi]);
+  layer.querySelector('.pin-x').style.cssText = `left:${px}px;top:${g.pad.t}px;height:${g.h - g.pad.t - g.pad.b}px`;
+  layer.querySelector('.pin-dot').style.cssText = `left:${px}px;top:${py}px`;
+}
+function renderPin() {
+  const ch = state.chart, box = $('#pinInfo');
+  if (!box) return;
+  box.hidden = ch?.pin == null;
+  if (box.hidden) { drawPin(); return; }
+  const then = ch.series.closes[ch.pin], now = priceOf(state.selected) ?? ch.series.closes.at(-1);
+  const diff = now - then, pct = (now / then - 1) * 100, dir = diff >= 0 ? 'up' : 'down';
+  box.className = 'pin-info ' + dir;
+  box.innerHTML = `
+    <span class="pin-from">From ${pinDate(ch, ch.pin)} <b class="num">$${fmtPrice(then)}</b></span>
+    <span class="pin-arrow" aria-hidden="true">→</span>
+    <span class="pin-to">now <b class="num">$${fmtPrice(now)}</b></span>
+    <span class="pin-chg num ${dir}">${fmtPct(pct)} <span class="pin-abs">(${diff >= 0 ? '+' : '−'}$${fmtPrice(Math.abs(diff))})</span></span>
+    <button class="icon-btn pin-clear" id="pinClear" aria-label="Clear the comparison" title="Clear">${ICON_X}</button>`;
+  drawPin();
+}
+function pinAt(area, clientX) {
+  const ch = state.chart, g = ch?.geom;
+  if (!g) return;
+  const plotW = g.w - g.pad.l - g.pad.r - 12, mx = clientX - area.getBoundingClientRect().left;
+  if (mx < 0 || mx > g.w - g.pad.r + 8) return;
+  const abs = Math.max(0, Math.min(g.n - 1, Math.round(((mx - g.pad.l) / plotW) * (g.n - 1)))) + ch.vis.offset;
+  ch.pin = ch.pin === abs ? null : abs; // click the same point again to clear it
+  renderPin();
+}
+
+// ---- Simulator trades for the open asset ----
+function renderSimTrade() {
+  const k = state.selected, asset = assetByKey(k), body = $('#simBody');
+  if (!asset || !body) return;
+  const price = priceOf(k), real = state.results[k]?.history.source === 'live';
+  $('#simBuyToggle').disabled = !real || price == null;
+  const lots = simLotsOf(k);
+  if (!real) body.innerHTML = '<p class="position-empty">No real price for this asset right now, so it can\'t be traded in the simulator</p>';
+  else if (!lots.length) body.innerHTML = `<p class="position-empty">Buy ${asset.symbol} with pretend money at the live price. You have ${fmtMoney(state.sim.cash)} cash in the simulator</p>`;
+  else {
+    const pos = position(lots);
+    body.innerHTML = `
+      <div class="sim-hold">
+        <div><div class="pg-label">You hold</div><div class="pg-value num">${fmtQty(pos.qty)} <span class="pg-unit">${unitsOf(asset, pos.qty)}</span></div></div>
+        <div><div class="pg-label">Paid</div><div class="pg-value num">${fmtMoney(pos.cost)}</div></div>
+        <div><div class="pg-label">Worth now</div><div class="pg-value num">${pos.value == null ? '…' : fmtMoney(pos.value)}</div></div>
+        <div><div class="pg-label">Gain</div><div class="pg-value num ${pos.gain >= 0 ? 'up' : 'down'}">${pos.gain == null ? '…' : fmtSignedMoney(pos.gain)}</div>
+          ${pos.pct == null ? '' : `<div class="pg-sub num ${pos.gain >= 0 ? 'up' : 'down'}">${fmtPct(pos.pct)}</div>`}</div>
+      </div>
+      <div class="sim-sell"><span class="muted">Cash ${fmtMoney(state.sim.cash)}</span>
+        <button class="btn secondary small-btn" id="simSell">Sell all at ${price == null ? 'live price' : '$' + fmtPrice(price)}</button></div>`;
+  }
+  updateSimPreview();
+}
+function simAmount() { return parseNum($('#simAmount')?.value ?? ''); }
+function updateSimPreview() {
+  const box = $('#simPreview');
+  if (!box || $('#simForm').hidden) return;
+  const k = state.selected, asset = assetByKey(k), price = priceOf(k), amt = simAmount();
+  // the window's price follows the market while it's open
+  $('#simDlgPrice').textContent = price == null ? '…' : '$' + fmtPrice(price);
+  $('#simDlgCash').textContent = fmtMoney(state.sim.cash);
+  box.textContent = amt > 0 && price
+    ? `≈ ${fmtQty(+(amt / price).toPrecision(8))} ${unitsOf(asset, amt / price)} at $${fmtPrice(price)} · cash left ${fmtMoney(Math.max(0, state.sim.cash - amt))}`
+    : `Cash available ${fmtMoney(state.sim.cash)}`;
+}
+// The buy form, inside the Simulator card
+function openSimForm(show) {
+  const form = $('#simForm'), toggle = $('#simBuyToggle');
+  if (!form) return;
+  form.hidden = !show; toggle.hidden = show; toggle.setAttribute('aria-expanded', show);
+  $('#simError').textContent = '';
+  if (show) { $('#simAmount').value = ''; updateSimPreview(); $('#simAmount').focus(); }
+}
+$('#simPanel').addEventListener('input', e => { if (e.target.id === 'simAmount') { $('#simError').textContent = ''; updateSimPreview(); } });
+$('#simPanel').addEventListener('click', e => {
+  if (e.target.closest('#simCancel')) { openSimForm(false); $('#simBuyToggle').focus(); return; }
+  const chip = e.target.closest('[data-part]');
+  if (chip) { $('#simAmount').value = (Math.floor(state.sim.cash * +chip.dataset.part * 100) / 100).toFixed(2); updateSimPreview(); $('#simAmount').focus(); }
+});
+$('#simPanel').addEventListener('click', e => {
+  if (e.target.closest('#simBuyToggle')) return openSimForm(true);
+  if (e.target.closest('#simSell')) {
+    const k = state.selected, price = priceOf(k);
+    if (price == null) return;
+    const qty = simLotsOf(k).reduce((n, l) => n + l.qty, 0);
+    state.sim.cash = +(state.sim.cash + qty * price).toFixed(2);
+    state.sim.lots = state.sim.lots.filter(l => keyOf(l) !== k);
+    saveSim(); render();
+  }
+});
+$('#simPanel').addEventListener('submit', e => {
+  if (e.target.id !== 'simForm') return;
+  e.preventDefault();
+  const k = state.selected, a = assetByKey(k), price = priceOf(k), amt = simAmount();
+  const err = price == null ? 'No live price right now'
+    : !(amt > 0) ? 'Enter how much to spend'
+    : amt > state.sim.cash + 0.005 ? `You only have ${fmtMoney(state.sim.cash)} cash in the simulator` : '';
+  if (err) { $('#simError').textContent = err; return; }
+  const spend = Math.min(amt, state.sim.cash);
+  state.sim.lots.push({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+    symbol: a.symbol, class: a.class, ...(a.name ? { name: a.name } : {}), ...(a.id ? { coinId: a.id } : {}),
+    qty: spend / price, price, t: Date.now() });
+  state.sim.cash = +(state.sim.cash - spend).toFixed(2);
+  saveSim();
+  openSimForm(false);
+  render();
+  replay($('.sim-hold'), 'swap');
+});
 
 // ---- Your position in the open asset ----
 function renderPosition() {
@@ -683,9 +1044,10 @@ $('#detail').addEventListener('wheel', e => {
   zoomChart(area, e.clientX, Math.exp(Math.max(-300, Math.min(300, delta)) * 0.0015));
 }, { passive: false });
 
-let drag = null;
+let drag = null, pressX = null;
 $('#detail').addEventListener('pointerdown', e => {
   const area = e.target.closest('.chart-area');
+  if (area && e.button === 0) pressX = e.clientX;
   if (!area || e.button !== 0 || !isZoomed(state.chart)) return;
   drag = { area, x0: e.clientX, view: { ...state.chart.view }, id: e.pointerId };
   area.setPointerCapture(e.pointerId);
@@ -712,7 +1074,14 @@ const endDrag = e => {
 $('#detail').addEventListener('pointerup', endDrag);
 $('#detail').addEventListener('pointercancel', endDrag);
 $('#detail').addEventListener('dblclick', e => { if (e.target.closest('.chart-area')) resetZoom(); });
-$('#detail').addEventListener('click', e => { if (e.target.closest('#zoomReset')) resetZoom(); });
+$('#detail').addEventListener('click', e => {
+  if (e.target.closest('#zoomReset')) return resetZoom();
+  if (e.target.closest('#pinClear')) { state.chart.pin = null; return renderPin(); }
+  const area = e.target.closest('.chart-area');
+  // a click, not the end of a drag
+  if (area && pressX != null && Math.abs(e.clientX - pressX) < 5) pinAt(area, e.clientX);
+  pressX = null;
+});
 $('#detail').addEventListener('pointerout', e => {
   const area = e.target.closest('.chart-area');
   if (area && !area.contains(e.relatedTarget)) hideHover(area);
@@ -739,6 +1108,7 @@ function setView(view) {
   state.view = view;
   localStorage.setItem('listView', view);
   state.listAnimAt = performance.now();
+  dropPreview(null);
   if (state.selected && !visibleAssets().some(a => keyOf(a) === state.selected)) { state.selected = null; state.detailKey = null; }
   render();
   if (view === 'suggested' && !state.scan.at && !state.scan.running) scanSuggestions();
@@ -767,7 +1137,7 @@ function toggleSaved(k) {
   if (isSaved(k)) {
     state.watchlist = state.watchlist.filter(a => keyOf(a) !== k);
     // gone from view if you were looking at your watchlist
-    if (state.view === 'watchlist' && state.selected === k) { state.selected = null; state.detailKey = null; }
+    if (state.view === 'watchlist' && state.selected === k) { state.selected = null; state.detailKey = null; dropPreview(null); }
     state.starPop = null;
   } else {
     const t = assetByKey(k);
@@ -900,11 +1270,14 @@ async function addAsset(asset) {
   closeSuggestions();
   input.value = '';
   if (state.view !== 'watchlist') setView('watchlist');
-  if (state.watchlist.some(a => keyOf(a) === keyOf(asset))) { openAsset(keyOf(asset)); return; }
-  state.watchlist.push(asset); saveWatchlist();
+  const k = keyOf(asset);
+  if (isSaved(k)) { openAsset(k); return; }
+  // open it to look at, without saving it: star it to keep it in your watchlist
+  state.preview = asset;
+  state.selected = k; state.detailKey = null;
   render();
-  await analyze(asset);
-  openAsset(keyOf(asset));
+  if (!state.results[k]) { await analyze(asset); if (state.selected === k) { state.detailKey = null; render(); } }
+  if (window.matchMedia('(max-width: 900px)').matches) $('#detail').scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 function addFromSuggestion(t) {
@@ -956,15 +1329,21 @@ $('#refreshBtn').addEventListener('click', () => {
   if (state.view === 'suggested') scanSuggestions();
 });
 
+document.addEventListener('click', e => { if (e.target.closest('[data-open-settings]')) $('#settingsBtn').click(); });
 $('#settingsBtn').addEventListener('click', () => {
   closeMenu();
   $('#avKey').value = state.settings.avKey || '';
+  $('#tdKey').value = state.settings.tdKey || '';
+  $('#fhKey').value = state.settings.fhKey || '';
   $('#botUrl').value = state.settings.botUrl || '';
   $('#settings').showModal();
 });
 $('#settings').addEventListener('close', () => {
   if ($('#settings').returnValue !== 'save') return;
-  state.settings = { avKey: $('#avKey').value.trim(), botUrl: $('#botUrl').value.trim() };
+  const next = { tdKey: $('#tdKey').value.trim(), fhKey: $('#fhKey').value.trim(), avKey: $('#avKey').value.trim(), botUrl: $('#botUrl').value.trim() };
+  // appearance applies right away; only reload prices when the data settings changed
+  if (Object.keys(next).every(f => next[f] === (state.settings[f] || ''))) return;
+  state.settings = next;
   localStorage.setItem('settings', JSON.stringify(state.settings));
   Object.keys(localStorage).filter(k => k.startsWith('px:eq:') || k.startsWith('px:intra:')).forEach(k => localStorage.removeItem(k));
   state.results = {}; state.detailKey = null;
